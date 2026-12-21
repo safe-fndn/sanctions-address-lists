@@ -12,7 +12,11 @@ import httpx
 
 from sanctions_address_lists.http import DEFAULT_RETRIES, get_with_retries
 from sanctions_address_lists.models import AddressLink, SourceRecord, SourceResult
-from sanctions_address_lists.sources.errors import EmptyResultError, SchemaError
+from sanctions_address_lists.sources.errors import (
+    EmptyResultError,
+    SchemaError,
+    UpstreamUnavailableError,
+)
 from sanctions_address_lists.textscan import BOUNDARY_RE
 
 logger = logging.getLogger(__name__)
@@ -21,10 +25,12 @@ logger = logging.getLogger(__name__)
 def _is_transient(exc: Exception) -> bool:
     """Whether ``exc`` means the upstream was unavailable, not that something needs fixing.
 
-    Network/connection errors, broken response bodies, and 5xx responses are
-    transient. 4xx (e.g. the URL moved) and parse failures (the format changed)
-    are not.
+    Network/connection errors, broken response bodies, 5xx responses, and
+    redirects to a login page (``UpstreamUnavailableError``) are transient.
+    4xx (e.g. the URL moved) and parse failures (the format changed) are not.
     """
+    if isinstance(exc, UpstreamUnavailableError):
+        return True
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code >= 500
     return isinstance(exc, httpx.TransportError | httpx.DecodingError)
@@ -44,6 +50,9 @@ class SourceAdapter(ABC):
     JURISDICTION: ClassVar[str]
     SOURCE_URL: ClassVar[str]
     GATES_BUILD: ClassVar[bool] = True
+    # Hosts that, if a request ends up there after redirects, mean the dataset
+    # isn't being served to us (e.g. a login page) rather than that it changed.
+    UNAVAILABLE_HOSTS: ClassVar[frozenset[str]] = frozenset()
 
     def fetch(
         self, client: httpx.Client, *, retries: int = DEFAULT_RETRIES
@@ -61,9 +70,18 @@ class SourceAdapter(ABC):
             self.SOURCE_URL,
             parse=self.parse,
             retry_parse_errors=(SchemaError, EmptyResultError),
+            check_response=self._check_response,
             retries=retries,
         )
         return response.content, str(response.url), records, links
+
+    def _check_response(self, response: httpx.Response) -> None:
+        """Raise ``UpstreamUnavailableError`` if we were redirected to an unavailable host."""
+        if response.url.host in self.UNAVAILABLE_HOSTS:
+            raise UpstreamUnavailableError(
+                f"{self.SOURCE_URL} redirected to {response.url.host} "
+                "(a login page) instead of serving the dataset"
+            )
 
     @abstractmethod
     def parse(self, raw: bytes) -> tuple[list[SourceRecord], list[AddressLink]]:
@@ -97,7 +115,13 @@ class SourceAdapter(ABC):
         try:
             raw, resolved_url, records, links = self.fetch(client, retries=retries)
             content_hash = hashlib.sha256(raw).hexdigest()
-        except (httpx.HTTPError, SchemaError, EmptyResultError, ValueError) as exc:
+        except (
+            httpx.HTTPError,
+            SchemaError,
+            EmptyResultError,
+            UpstreamUnavailableError,
+            ValueError,
+        ) as exc:
             logger.error("%s: failed - %s", self.SOURCE_ID, exc)
             return SourceResult(
                 source_id=self.SOURCE_ID,

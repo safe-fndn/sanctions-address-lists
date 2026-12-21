@@ -241,6 +241,46 @@ def test_failed_run_flags_upstream_unavailability_as_transient(
     assert result.transient is transient
 
 
+def _eu_client(
+    monkeypatch: pytest.MonkeyPatch, *, login_wall: bool
+) -> tuple[httpx.Client, list[str]]:
+    """A client for the EU URL that either serves an HTML page directly or via EU Login."""
+    requested: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        if login_wall and request.url.host == "webgate.ec.europa.eu":
+            return httpx.Response(
+                303, headers={"Location": "https://ecas.ec.europa.eu/cas/login?loginRequestId=x"}
+            )
+        return httpx.Response(200, content=b"<html><head><title>EU Login</title></head></html>")
+
+    monkeypatch.setattr(http, "_RETRY_BACKOFF_SECONDS", 0.0)
+    return httpx.Client(transport=httpx.MockTransport(_handler), follow_redirects=True), requested
+
+
+def test_eu_redirect_to_login_page_is_transient_and_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, requested = _eu_client(monkeypatch, login_wall=True)
+    result = EuAdapter().run(client=client)
+    assert result.status == "failed"
+    assert result.transient is True
+    assert "ecas.ec.europa.eu" in (result.error or "")
+    # One redirect hop, no retries.
+    assert [httpx.URL(u).host for u in requested] == ["webgate.ec.europa.eu", "ecas.ec.europa.eu"]
+
+
+def test_eu_html_served_from_source_host_still_fails_hard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, requested = _eu_client(monkeypatch, login_wall=False)
+    result = EuAdapter().run(client=client)
+    assert result.status == "failed"
+    assert result.transient is False
+    assert len(requested) == DEFAULT_RETRIES
+
+
 # --- parse failures are retried in the HTTP retry loop ------------------------
 
 
