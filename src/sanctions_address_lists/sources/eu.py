@@ -33,6 +33,8 @@ class EuAdapter(SourceAdapter):
         "xmlFullSanctionsList_1_1/content?token=dG9rZW4tMjAxNw"
     )
     GATES_BUILD = True
+    # Since ~2026-12-17 the FSF download redirects anonymous clients to EU Login.
+    UNAVAILABLE_HOSTS = frozenset({"ecas.ec.europa.eu"})
 
     def parse(self, raw: bytes) -> tuple[list[SourceRecord], list[AddressLink]]:
         try:

@@ -37,6 +37,7 @@ def get_with_retries[T](
     *,
     parse: Callable[[bytes], T],
     retry_parse_errors: tuple[type[Exception], ...] = (),
+    check_response: Callable[[httpx.Response], None] | None = None,
     retries: int = DEFAULT_RETRIES,
     sleep: Callable[[float], None] = time.sleep,
 ) -> tuple[httpx.Response, T]:
@@ -47,6 +48,10 @@ def get_with_retries[T](
     truncated download that HTTP can't detect: a chunked response terminated
     cleanly around a gzip stream that was cut short (httpx doesn't check that
     the gzip stream is complete), which only surfaces as a parse failure.
+
+    ``check_response`` runs on every 2xx/3xx response (after
+    ``raise_for_status``, before parsing); whatever it raises propagates
+    immediately, without retrying.
 
     Backoff between attempts is 5s, 15s, 45s, 135s (x3 each time), so with the
     default 5 attempts an upstream outage of ~3 minutes is ridden out.
@@ -65,6 +70,8 @@ def get_with_retries[T](
         else:
             if response.status_code < 500:
                 response.raise_for_status()
+                if check_response is not None:
+                    check_response(response)
                 if not response.content:
                     raise ValueError(f"GET {url} returned an empty body")
                 try:

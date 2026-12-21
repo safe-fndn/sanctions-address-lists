@@ -9,3 +9,11 @@ class SchemaError(Exception):
 
 class EmptyResultError(Exception):
     """The dataset parsed to zero records (a valid source may still yield zero addresses)."""
+
+
+class UpstreamUnavailableError(Exception):
+    """The source answered, but not with the dataset (e.g. it now sits behind a login page).
+
+    Treated like an outage: not retried within a run, flagged as transient so the
+    last good data is carried forward until the source has been unavailable too long.
+    """
